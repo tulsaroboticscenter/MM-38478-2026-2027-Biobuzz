@@ -32,8 +32,10 @@ public class WaitShootAndPark extends LinearOpMode {
     static final double START_DELAY_SEC = 10.0;
 
     // ---------------- Parking ----------------
-    static final double PARK_BACK_IN   = 6;    // back 6 in
-    static final double PARK_STRAFE_IN = 32;   // strafe LEFT 2 ft 8 in
+    static final double PARK_BACK_IN    = 8;     // back 4 in
+    // Heading to turn to: -90 = turn RIGHT (clockwise), +90 = turn LEFT (counter-clockwise)
+    static final double PARK_TURN_DEG   = -90;
+    static final double PARK_TO_WALL_IN = 30;    // then back 4 ft toward the wall
 
     // ---------------- Drive constants ----------------
     // goBILDA 5203 435 RPM (1:1) = 384.5 ticks/rev; goBILDA 96mm mecanum.
@@ -54,7 +56,9 @@ public class WaitShootAndPark extends LinearOpMode {
     static final double HOLD_SEC   = 0.2;   // how long to hold
 
     // ---------------- Heading (IMU) correction while driving ----------------
-    static final double TARGET_HEADING     = 0.0;    // = how robot was aimed at START
+    // Heading the robot holds while driving. 0 = how robot was aimed at START.
+    // turnToHeading() changes it; every drive after that holds the new heading.
+    private double targetHeading = 0.0;
     static final double DRIVE_HEADING_KP   = 0.04;   // per degree of error
     static final double DRIVE_HEADING_KI   = 0.002;  // builds up if a small error persists
     static final double HEADING_I_LIMIT    = 0.15;   // cap on the build-up term
@@ -64,13 +68,14 @@ public class WaitShootAndPark extends LinearOpMode {
     static final double CROSS_TRACK_KP     = 0.08;   // power per inch of sideways drift
     static final double MAX_CROSS_CORRECT  = 0.2;
 
-    // ---------------- Straightening in place ----------------
+    // ---------------- Turning / straightening in place ----------------
     static final double TURN_KP            = 0.02;
     static final double TURN_MIN_POWER     = 0.10;
     static final double TURN_MAX_POWER     = 0.40;
     static final double HEADING_TOL_DEG    = 1.0;
     static final double TURN_SETTLE_SEC    = 0.15;
-    static final double TURN_TIMEOUT_SEC   = 1.5;
+    static final double TURN_TIMEOUT_SEC   = 1.5;   // small straighten after a drive
+    static final double BIG_TURN_TIMEOUT_SEC = 3.0; // a full 90-degree turn
 
     // ---------------- Shooter / intake constants ----------------
     static final double BARREL_TICKS_PER_REV = 28.0;   // goBILDA 6000 RPM
@@ -127,6 +132,8 @@ public class WaitShootAndPark extends LinearOpMode {
 
             telemetry.addLine("Wait, Shoot + Park");
             telemetry.addData("Start delay", "%.0f s", START_DELAY_SEC);
+            telemetry.addData("Park", "Back %.0f in, turn %s 90, back %.0f in to wall",
+                    PARK_BACK_IN, PARK_TURN_DEG < 0 ? "RIGHT" : "LEFT", PARK_TO_WALL_IN);
             telemetry.addData("Heading (zeroed)", "%.1f deg", getHeading());
             telemetry.addData("Raw IMU yaw", "%.1f deg", getRawYaw());
             telemetry.update();
@@ -172,8 +179,10 @@ public class WaitShootAndPark extends LinearOpMode {
         intake.setPower(0);
 
         // 9. Park
-        driveInches(-PARK_BACK_IN, 0,   DRIVE_POWER);   // back 6 in
-        driveInches(0, -PARK_STRAFE_IN, PARK_POWER);    // strafe left 2 ft 8 in
+        driveInches(-PARK_BACK_IN, 0, DRIVE_POWER);      // back 4 in
+        turnToHeading(PARK_TURN_DEG);                     // turn 90 degrees
+        driveInches(-PARK_TO_WALL_IN, 0, PARK_POWER);     // back 4 ft toward the wall
+        driveInches(2, 0, PARK_POWER);     // back give space from the wall
 
         telemetry.addData("Auto", "Complete");
         telemetry.update();
@@ -184,11 +193,12 @@ public class WaitShootAndPark extends LinearOpMode {
 
     /**
      * Drive a set distance using encoders while:
-     *   - holding heading with the IMU (P + small I term),
+     *   - holding targetHeading with the IMU (P + small I term),
      *   - correcting sideways drift using the wheel encoders,
      *   - ramping up at the start and slowing down at the end.
      * Then brake, hold position, and straighten before returning.
      * forwardIn: + forward, - backward.   strafeIn: + right, - left.
+     * (Directions are relative to the robot, not the field.)
      */
     private void driveInches(double forwardIn, double strafeIn, double maxPower) {
         if (!opModeIsActive()) return;
@@ -245,7 +255,7 @@ public class WaitShootAndPark extends LinearOpMode {
             speed = Math.max(speed, MIN_DRIVE_POWER);
 
             // Heading correction (IMU yaw + is CCW; drive "yaw" + is CW)
-            double headingError = angleWrap(getHeading() - TARGET_HEADING);
+            double headingError = angleWrap(getHeading() - targetHeading);
             headingIntegral += headingError * dt;
             double iTerm = Range.clip(headingIntegral * DRIVE_HEADING_KI, -HEADING_I_LIMIT, HEADING_I_LIMIT);
             double turn  = Range.clip(headingError * DRIVE_HEADING_KP + iTerm,
@@ -262,7 +272,7 @@ public class WaitShootAndPark extends LinearOpMode {
 
             telemetry.addData("Driving", "fwd %.0f in, strafe %.0f in", forwardIn, strafeIn);
             telemetry.addData("Remaining", "%.1f in", remaining / TICKS_PER_INCH);
-            telemetry.addData("Heading", "%.1f deg (turn %.2f)", getHeading(), turn);
+            telemetry.addData("Heading", "%.1f deg (target %.0f, turn %.2f)", getHeading(), targetHeading, turn);
             telemetry.addData("Side drift", "%.2f in (corr %.2f)", crossIn, crossCmd);
             showShooterTelemetry();
             telemetry.update();
@@ -270,7 +280,15 @@ public class WaitShootAndPark extends LinearOpMode {
 
         stopDrive();
         holdPosition();
-        straighten();
+        straighten(TURN_TIMEOUT_SEC);
+        holdPosition();
+    }
+
+    /** Turn in place to a new heading (degrees, + = counter-clockwise) and keep it for later drives. */
+    private void turnToHeading(double headingDeg) {
+        if (!opModeIsActive()) return;
+        targetHeading = angleWrap(headingDeg);
+        straighten(BIG_TURN_TIMEOUT_SEC);
         holdPosition();
     }
 
@@ -291,14 +309,14 @@ public class WaitShootAndPark extends LinearOpMode {
         }
     }
 
-    /** Turn in place back to TARGET_HEADING before the next step. */
-    private void straighten() {
+    /** Turn in place to targetHeading. */
+    private void straighten(double timeoutSec) {
         ElapsedTime turnTimer = new ElapsedTime();
         ElapsedTime settleTimer = new ElapsedTime();
         boolean inTol = false;
 
-        while (opModeIsActive() && turnTimer.seconds() < TURN_TIMEOUT_SEC) {
-            double error = angleWrap(getHeading() - TARGET_HEADING);
+        while (opModeIsActive() && turnTimer.seconds() < timeoutSec) {
+            double error = angleWrap(getHeading() - targetHeading);
 
             if (Math.abs(error) <= HEADING_TOL_DEG) {
                 if (!inTol) { inTol = true; settleTimer.reset(); }
@@ -311,7 +329,7 @@ public class WaitShootAndPark extends LinearOpMode {
                 setDrivePowers(0, 0, turn);
             }
 
-            telemetry.addData("Straightening", "heading %.1f deg", getHeading());
+            telemetry.addData("Turning", "heading %.1f deg -> target %.0f", getHeading(), targetHeading);
             showShooterTelemetry();
             telemetry.update();
         }

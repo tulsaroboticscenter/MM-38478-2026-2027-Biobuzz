@@ -34,6 +34,9 @@ public class FieldCentricTeleop extends LinearOpMode {
     static final GoBildaPinpointDriver.EncoderDirection X_POD_DIR = GoBildaPinpointDriver.EncoderDirection.FORWARD;
     static final GoBildaPinpointDriver.EncoderDirection Y_POD_DIR = GoBildaPinpointDriver.EncoderDirection.FORWARD;
 
+    // How long the robot must sit still while the Pinpoint IMU recalibrates.
+    static final long IMU_RECAL_MS = 300;
+
     // Mecanum strafing is a little weaker than driving straight; this evens it out.
     static final double STRAFE_GAIN = 1.1;
 
@@ -48,6 +51,7 @@ public class FieldCentricTeleop extends LinearOpMode {
     private double headingOffset = 0;      // Pinpoint heading that counts as "away from driver"
     private boolean fieldCentric = true;
     private String intakeFlag = "Off";
+    private String lastReset = "At start";
 
     @Override
     public void runOpMode() {
@@ -91,7 +95,7 @@ public class FieldCentricTeleop extends LinearOpMode {
         pinpoint.setEncoderResolution(POD_TYPE);
         pinpoint.setEncoderDirections(X_POD_DIR, Y_POD_DIR);
         pinpoint.resetPosAndIMU();   // robot must sit still for a moment while this calibrates
-        sleep(300);
+        sleep(IMU_RECAL_MS);
         pinpoint.update();
         resetHeading();
 
@@ -104,7 +108,8 @@ public class FieldCentricTeleop extends LinearOpMode {
 
             telemetry.addLine("Field Centric TeleOp");
             telemetry.addLine("Point robot AWAY from drivers before START.");
-            telemetry.addLine("OPTIONS = reset forward, SHARE = field/robot centric");
+            telemetry.addLine("TRIANGLE = full IMU reset   OPTIONS = quick reset");
+            telemetry.addLine("SHARE = field/robot centric");
             telemetry.addData("Pinpoint", pinpoint.getDeviceStatus());
             telemetry.addData("Heading", "%.1f deg", Math.toDegrees(getHeading()));
             telemetry.update();
@@ -117,17 +122,30 @@ public class FieldCentricTeleop extends LinearOpMode {
         double barrelRPM = BARREL_RPM_INIT;
         boolean barrelOn = false;
         boolean optionsLast = false;
+        boolean triangleLast = false;
         boolean shareLast = false;
 
         while (opModeIsActive()) {
 
             pinpoint.update();   // read the Pinpoint every loop
 
-            // ---- Heading reset / mode toggle (edge-triggered) ----
+            // ---- TRIANGLE: full IMU reset (recalibrate gyro + zero heading) ----
+            boolean triangleNow = gamepad1.triangle;
+            if (triangleNow && !triangleLast) {
+                fullImuReset();
+            }
+            triangleLast = triangleNow;
+
+            // ---- OPTIONS: quick heading reset (no pause) ----
             boolean optionsNow = gamepad1.options;
-            if (optionsNow && !optionsLast) resetHeading();
+            if (optionsNow && !optionsLast) {
+                resetHeading();
+                lastReset = String.format("Quick reset @ %.0f s", runtime.seconds());
+                gamepad1.rumble(200);
+            }
             optionsLast = optionsNow;
 
+            // ---- SHARE: toggle field / robot centric ----
             boolean shareNow = gamepad1.share;
             if (shareNow && !shareLast) fieldCentric = !fieldCentric;
             shareLast = shareNow;
@@ -228,6 +246,8 @@ public class FieldCentricTeleop extends LinearOpMode {
 
             telemetry.addData("Drive mode", fieldCentric ? "FIELD CENTRIC" : "ROBOT CENTRIC");
             telemetry.addData("Heading", "%.1f deg", Math.toDegrees(getHeading()));
+            telemetry.addData("Last reset", lastReset);
+            telemetry.addLine("TRIANGLE = full IMU reset   OPTIONS = quick reset");
             telemetry.addData("Position", "X %.1f in, Y %.1f in",
                     pose.getX(DistanceUnit.INCH), pose.getY(DistanceUnit.INCH));
             telemetry.addData("Pinpoint", pinpoint.getDeviceStatus());
@@ -252,6 +272,28 @@ public class FieldCentricTeleop extends LinearOpMode {
     /** Make the robot's current direction count as "away from the driver". */
     private void resetHeading() {
         headingOffset = pinpoint.getPosition().getHeading(AngleUnit.RADIANS);
+    }
+
+    /**
+     * Full IMU reset: stop the drive, recalibrate the Pinpoint's gyro while the
+     * robot sits still, then make the current direction "away from the driver".
+     */
+    private void fullImuReset() {
+        frontLeftDrive.setPower(0);
+        frontRightDrive.setPower(0);
+        backLeftDrive.setPower(0);
+        backRightDrive.setPower(0);
+
+        telemetry.addLine(">> Recalibrating IMU... hold still");
+        telemetry.update();
+
+        pinpoint.recalibrateIMU();
+        sleep(IMU_RECAL_MS);
+        pinpoint.update();
+        resetHeading();
+
+        lastReset = String.format("Full IMU reset @ %.0f s", runtime.seconds());
+        gamepad1.rumbleBlips(2);   // two short buzzes = done
     }
 
     /** Keep an angle between -PI and +PI. */
